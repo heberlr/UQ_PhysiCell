@@ -42,6 +42,12 @@ Columns marked **BLOB** cannot be read meaningfully with SQL — use the loader 
 | `Samples` | `SampleID`, `ParamName`, `ParamValue` | Yes | Long format, one row per (sample, parameter). `load_samples` returns `{SampleID: {param: value}}`. |
 | `Output` | `SampleID`, `ReplicateID`, `Seed`, **`Data`** | `Data`: **no** | One row per simulation. `Data` is a **zstd-compressed pickle** (older databases may use zlib). `load_output` |
 
+An empty parameter set is stored as one `Samples` row with `ParamName` and
+`ParamValue` both `NULL`. `load_samples` returns it as `{SampleID: {}}`.
+For example, an OAT study with `params_info={}` runs only the reference sample.
+Increasing `numreplicates` and rerunning adds the missing replicates when the
+rest of the effective model configuration matches.
+
 What `Output.Data` contains depends on the storage mode chosen when the study ran (see {doc}`model_analysis`). `ma_db.get_storage_mode(db)` tells you which one a database uses, by deserializing a single stored run:
 
 | `get_storage_mode` | How the study was run | `QoIs` table | `Data` after loading |

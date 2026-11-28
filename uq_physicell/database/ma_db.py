@@ -316,6 +316,8 @@ def insert_samples(db_file: str, dic_samples: dict):
     cursor = conn.cursor()
     try:
         for sample_id, params in dic_samples.items():
+            if not params:
+                cursor.execute('INSERT INTO Samples (SampleID, ParamName, ParamValue) VALUES (?, NULL, NULL)', (sample_id,))
             for param_name, param_value in params.items():
                 cursor.execute('INSERT INTO Samples (SampleID, ParamName, ParamValue) VALUES (?, ?, ?)', (sample_id, param_name, param_value))
         conn.commit()
@@ -529,12 +531,14 @@ def load_samples(db_file: str) -> dict:
     conn = sqlite3.connect(db_file)
     cursor = conn.cursor()
     try:
-        cursor.execute('SELECT * FROM Samples')
-        samples = cursor.fetchall()
-        df_samples = pd.DataFrame(samples, columns=['SampleID', 'ParamName', 'ParamValue'])
-        # Convert to dictionary of dictionaries sorted by SampleID
-        dic_samples = df_samples.pivot(index="SampleID", columns="ParamName", 
-                                      values="ParamValue").sort_index().to_dict(orient="index")
+        cursor.execute('SELECT SampleID, ParamName, ParamValue FROM Samples ORDER BY SampleID')
+        dic_samples = {}
+        for sample_id, param_name, param_value in cursor.fetchall():
+            params = dic_samples.setdefault(sample_id, {})
+            if param_name is not None:
+                if param_name in params:
+                    raise ValueError(f"Duplicate parameter {param_name!r} for SampleID {sample_id}.")
+                params[param_name] = param_value
         return dic_samples
     except sqlite3.Error as e:
         raise RuntimeError(f"Error loading samples: {e}")
@@ -932,7 +936,15 @@ def check_simulations_db(PhysiCellModel: PhysiCell_Model, sampler: str, param_di
             if stored_effective_hash:
                 current_fingerprint = PhysiCellModel.build_effective_config_fingerprint()
                 current_effective_hash = current_fingerprint['effective_run_hash']
-                if stored_effective_hash != current_effective_hash:
+                # Older and current databases include numreplicates in the hash.
+                # Accept a prior count only if every other hashed setting matches.
+                compatible = stored_effective_hash == current_effective_hash
+                if not compatible:
+                    compatible = any(
+                        PhysiCellModel.build_effective_config_fingerprint(num_replicates_override=n)['effective_run_hash'] == stored_effective_hash
+                        for n in range(1, PhysiCellModel.numReplicates)
+                    )
+                if not compatible:
                     raise ValueError(
                         "Effective run configuration hash mismatch. "
                         f"Expected: {stored_effective_hash}, Found: {current_effective_hash}."
