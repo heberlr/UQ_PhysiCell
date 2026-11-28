@@ -4,6 +4,7 @@
 import os
 import tempfile
 import pickle
+import sqlite3
 import pytest
 import pandas as pd
 import numpy as np
@@ -365,6 +366,65 @@ class TestDatabaseCreation:
         finally:
             if os.path.exists(db_file):
                 os.remove(db_file)
+
+
+def test_empty_sample_round_trip_and_qoi_discovery(tmp_path, monkeypatch):
+    from uq_physicell.model_analysis import utils
+    from uq_physicell.model_analysis.samplers import run_local_sampler
+
+    db = str(tmp_path / 'study.db')
+    create_structure(db)
+    samples = run_local_sampler({}, 'OAT')
+    assert samples == {0: {}}
+    insert_samples(db, samples)
+    insert_output(db, 0, 0, pickle.dumps([]))
+    assert load_samples(db) == samples
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT * FROM Samples').fetchall() == [(0, None, None)]
+    monkeypatch.setattr(utils, '_qoi_process_run', lambda key: [
+        {'SampleID': key[0], 'ReplicateID': key[1], 'time': 0, 'q': 42}
+    ])
+    result = utils.calculate_qoi_from_db_file(db, {'q': lambda mcds: 42}, mode='long')
+    assert result[['SampleID', 'ReplicateID', 'q']].values.tolist() == [[0, 0, 42]]
+
+
+@pytest.mark.parametrize('legacy', ['missing', 'current'])
+def test_empty_sample_resume_with_more_replicates(tmp_path, monkeypatch, legacy):
+    from uq_physicell import PhysiCell_Model
+    from uq_physicell.database.ma_db import check_simulations_db
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'project').write_text('')
+    (tmp_path / 'settings.xml').write_text(
+        '<PhysiCell_settings><parallel><omp_num_threads>1</omp_num_threads></parallel>'
+        '<cell_rules><rulesets><ruleset format="csv" enabled="false">'
+        '<folder>.</folder><filename>rules.csv</filename></ruleset></rulesets></cell_rules>'
+        '</PhysiCell_settings>'
+    )
+    ini = tmp_path / 'study.ini'
+    def write_ini(count, extra=''):
+        ini.write_text(f'[M]\nexecutable = ./project\nconfigfile_ref = settings.xml\nnumreplicates = {count}\n{extra}')
+    write_ini(3)
+    model = PhysiCell_Model(str(ini), 'M')
+    db = str(tmp_path / 'study.db')
+    create_structure(db)
+    insert_metadata(db, 'OAT', str(ini), 'M', effective_run_hash=model.build_effective_config_fingerprint()['effective_run_hash'])
+    if legacy == 'current':
+        insert_samples(db, {0: {}})
+    for replicate in range(3):
+        insert_output(db, 0, replicate, pickle.dumps([]))
+    write_ini(5)
+    model = PhysiCell_Model(str(ini), 'M')
+    exists, parameters, samples, replicates = check_simulations_db(model, 'OAT', {}, {0: {}}, {}, db)
+    assert exists and parameters == [{}, {}] and samples == [0, 0]
+    assert set(replicates) == {3, 4}
+    assert load_samples(db) == {0: {}}
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT * FROM Samples').fetchall() == [(0, None, None)]
+    write_ini(5, "parameters = {'.//parallel/omp_num_threads': '2'}\n")
+    changed_model = PhysiCell_Model(str(ini), 'M')
+    with pytest.raises(ValueError, match='configuration hash mismatch'):
+        check_simulations_db(changed_model, 'OAT', {}, {0: {}}, {}, db)
 
 
 class TestOutputSeedMigration:

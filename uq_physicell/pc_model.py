@@ -412,7 +412,7 @@ class PhysiCell_Model:
         
         return self.active_processes 
 
-    def build_effective_config_fingerprint(self) -> dict:
+    def build_effective_config_fingerprint(self, num_replicates_override: int = None) -> dict:
         """Build a stable fingerprint of the active run configuration.
 
         The fingerprint is derived from:
@@ -428,6 +428,8 @@ class PhysiCell_Model:
         rules_file_hash = _sha256_file(self.RULES_RefPath)
 
         structure_config = _load_ini_section_as_dict(self.configFilePath, self.keyModel)
+        if num_replicates_override is not None:
+            structure_config['numreplicates'] = str(num_replicates_override)
         structure_config_hash = _hash_canonical_dict(structure_config)
 
         # Canonical payload used as the source of truth for compatibility checks.
