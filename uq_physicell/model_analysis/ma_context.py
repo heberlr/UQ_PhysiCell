@@ -2,7 +2,7 @@ import numpy as np
 import os, sys, io
 import logging
 import pickle
-import traceback
+import shutil
 import signal
 import threading
 from contextlib import redirect_stdout
@@ -28,7 +28,27 @@ from uq_physicell import PhysiCell_Model
 from .samplers import run_local_sampler, run_global_sampler
 from ..utils.model_wrapper import run_replicate, run_replicate_serializable
 from ..utils.sumstats import _convert_qoi_function_to_string, recreate_qoi_functions
-from ..database.ma_db import create_structure, insert_metadata, insert_param_space, insert_qois, insert_samples, insert_output, check_simulations_db, _disable_wal_mode
+from ..database.ma_db import create_structure, insert_metadata, insert_param_space, insert_qois, insert_samples, insert_output, check_simulations_db, _enable_wal_mode, _disable_wal_mode
+from ..database.compression import compress_data
+
+
+_MPI_RESULT_TAG = 4101
+_MPI_ACK_TAG = 4102
+
+
+def _cleanup_replicate_output(model, sample_id, replicate_id, logger):
+    """Remove one replicate's output directory after its database row commits."""
+    try:
+        output_path = model._get_output_path(sample_id, replicate_id)
+        if isinstance(output_path, (str, bytes, os.PathLike)) and os.path.isdir(output_path):
+            shutil.rmtree(output_path)
+    except Exception as exc:
+        logger.warning(
+            "Could not remove output directory for Sample %s, Replicate %s: %s",
+            sample_id,
+            replicate_id,
+            exc,
+        )
 
 
 class ModelAnalysisContext:
@@ -325,6 +345,7 @@ def run_simulations(context: ModelAnalysisContext):
         rank = 0
     
     # Initialize the PhysiCell model - in all ranks to avoid issues with MPI
+    model_init_error = None
     try:
         PhysiCellModel = PhysiCell_Model(context.dic_metadata['IniFilePath'], context.dic_metadata['StrucName'])
         # Every sampled parameter must reach PhysiCell, or it would be silently dropped
@@ -334,37 +355,46 @@ def run_simulations(context: ModelAnalysisContext):
         config_fingerprint = PhysiCellModel.build_effective_config_fingerprint()
     except Exception as e:
         context.logger.error(f"Error initializing PhysiCell model: {e}")
-        raise
-
-    # Initialize or load the database structure
-    if rank == 0:
-        # Capture PhysiCell model info output and log it
-        info_buffer = io.StringIO()
-        with redirect_stdout(info_buffer):
-            PhysiCellModel.info()
-        info_output = info_buffer.getvalue().strip()
-        if info_output:
-            context.logger.info(f"PhysiCell Model Information:\n{info_output}")
-        
-        # Check if the db file already exists
-        try:
-            exist_db, All_Parameters, All_Samples, All_Replicates = check_simulations_db(PhysiCellModel, context.dic_metadata['Sampler'], context.params_dict, context.dic_samples, context.qois_dict, context.db_path)
-        except Exception as e: 
-            context.logger.error(f"Error checking existing database {context.db_path}: {e}")
+        if not use_mpi or size == 1:
             raise
-        # Remove the output folder - to avoid overwriting
-        if os.path.exists(PhysiCellModel.output_folder):
-            os.system('rm -rf ' + PhysiCellModel.output_folder)
-        if not exist_db:
-            # Initialize database structure
-            context.logger.info(f"Creating database structure in {context.db_path}")
-            try: create_structure(context.db_path)
-            except Exception as e:
-                context.logger.error(f"Error creating database structure: {e}")
-                raise
-            # Insert metadata
-            context.logger.info(f"Inserting metadata, parameter space, and QoIs into the database")
-            try:
+        model_init_error = f"Rank {rank}: {type(e).__name__}: {e}"
+
+    if use_mpi and size > 1:
+        # No rank should continue toward database setup if a peer could not
+        # initialize its local model; otherwise the first broadcast can hang.
+        init_errors = comm.allgather(model_init_error)
+        failed_ranks = [error for error in init_errors if error]
+        if failed_ranks:
+            raise RuntimeError("MPI model initialization failed: " + "; ".join(failed_ranks))
+
+    # Initialize/load the database on rank 0. In a multi-rank run, broadcast
+    # setup failures before workers wait for the database metadata broadcasts.
+    root_setup_error = None
+    if rank == 0:
+        try:
+            info_buffer = io.StringIO()
+            with redirect_stdout(info_buffer):
+                PhysiCellModel.info()
+            info_output = info_buffer.getvalue().strip()
+            if info_output:
+                context.logger.info(f"PhysiCell Model Information:\n{info_output}")
+
+            exist_db, All_Parameters, All_Samples, All_Replicates = check_simulations_db(
+                PhysiCellModel,
+                context.dic_metadata['Sampler'],
+                context.params_dict,
+                context.dic_samples,
+                context.qois_dict,
+                context.db_path,
+            )
+            # Remove stale output from an earlier run before workers start.
+            if os.path.exists(PhysiCellModel.output_folder):
+                shutil.rmtree(PhysiCellModel.output_folder)
+
+            if not exist_db:
+                context.logger.info(f"Creating database structure in {context.db_path}")
+                create_structure(context.db_path)
+                context.logger.info("Inserting metadata, parameter space, and QoIs into the database")
                 insert_metadata(
                     context.db_path,
                     context.dic_metadata['Sampler'],
@@ -378,19 +408,27 @@ def run_simulations(context: ModelAnalysisContext):
                 )
                 insert_param_space(context.db_path, context.params_dict)
                 insert_qois(context.db_path, context.qois_dict)
-            except Exception as e:
-                # Print traceback for debugging
-                traceback.print_exc()
-                context.logger.error(f"Error inserting data into the database: {e}")
+                context.logger.info("Inserting samples into the database")
+                insert_samples(context.db_path, context.dic_samples)
+
+            # Journal mode is persistent. Configure it once before any local
+            # or MPI workers begin processing simulation results.
+            _enable_wal_mode(context.db_path)
+        except Exception as exc:
+            context.logger.error(f"Rank 0 database setup failed: {exc}")
+            if not use_mpi or size == 1:
                 raise
-            # Populate Samples table
-            context.logger.info(f"Inserting samples into the database")
-            insert_samples(context.db_path, context.dic_samples)
+            root_setup_error = f"{type(exc).__name__}: {exc}"
     else:
         exist_db = None
         All_Samples = None
         All_Replicates = None
         All_Parameters = None
+
+    if use_mpi and size > 1:
+        root_setup_error = comm.bcast(root_setup_error, root=0)
+        if root_setup_error:
+            raise RuntimeError(f"Rank 0 database setup failed: {root_setup_error}")
 
     if use_mpi:
         exist_db = comm.bcast(exist_db, root=0)
@@ -512,56 +550,159 @@ def run_simulations(context: ModelAnalysisContext):
     # Running using MPI
     ###################################
     elif use_mpi:
-        # Split simulations into ranks
-        SplitIndexes = np.array_split(np.arange(len(All_Samples)), size, axis=0)
-        context.logger.info(f"Rank {rank} assigned {len(SplitIndexes[rank])} simulations: indices {SplitIndexes[rank].tolist() if len(SplitIndexes[rank]) > 0 else []}")
+        def run_mpi_simulation(ind_sim):
+            sample_id = All_Samples[ind_sim]
+            replicate_id = All_Replicates[ind_sim]
+            parameters_xml = {key: All_Parameters[ind_sim][key] for key in params_xml} if params_xml else np.array([])
+            parameters_rules = {key: All_Parameters[ind_sim][key] for key in params_rules} if params_rules else np.array([])
 
-        # Run simulations (MPI)
-        for ind_sim in SplitIndexes[rank]:
-            if context.cancelled():
-                context.logger.info(f"Rank {rank}: Simulation cancelled.")
-                break
-            ParametersXML = {key: All_Parameters[ind_sim][key] for key in params_xml} if params_xml else np.array([])
-            ParametersRules = {key: All_Parameters[ind_sim][key] for key in params_rules} if params_rules else np.array([])
-            try:
-                if context.summary_function:
-                    result_data_nonserialized = PhysiCellModel.RunModel(
-                        All_Samples[ind_sim], All_Replicates[ind_sim], ParametersXML, ParametersRules, RemoveConfigFile=True, SummaryFunction=context.summary_function, random_seed=All_Seeds[ind_sim])
-                    result_data = pickle.dumps(result_data_nonserialized)
-                    seed = PhysiCellModel._last_random_seed
-                else:
-                    _, _, result_data, seed = run_replicate(
-                        PhysiCellModel=PhysiCellModel,
-                        sample_id=All_Samples[ind_sim],
-                        replicate_id=All_Replicates[ind_sim],
-                        ParametersXML=ParametersXML,
-                        ParametersRules=ParametersRules,
-                        qoi_functions=context.qois_dict,
-                        qoi_def=context.qoi_def,
-                        #return_binary_output,
-                        #drop_columns,
-                        #custom_summary_function,
-                        return_seed=True,
-                        random_seed=All_Seeds[ind_sim],
-                    )
-
-            except Exception as e:
-                context.logger.error(
-                    f"Rank {rank}: Error running simulation for Sample: {All_Samples[ind_sim]}, Replicate: {All_Replicates[ind_sim]}: {e}"
+            if context.summary_function:
+                result = PhysiCellModel.RunModel(
+                    sample_id,
+                    replicate_id,
+                    parameters_xml,
+                    parameters_rules,
+                    RemoveConfigFile=True,
+                    SummaryFunction=context.summary_function,
+                    random_seed=All_Seeds[ind_sim],
                 )
-                continue
+                result_data = pickle.dumps(result)
+                seed = PhysiCellModel._last_random_seed
+            else:
+                _, _, result_data, seed = run_replicate(
+                    PhysiCellModel=PhysiCellModel,
+                    sample_id=sample_id,
+                    replicate_id=replicate_id,
+                    ParametersXML=parameters_xml,
+                    ParametersRules=parameters_rules,
+                    qoi_functions=context.qois_dict,
+                    qoi_def=context.qoi_def,
+                    return_seed=True,
+                    random_seed=All_Seeds[ind_sim],
+                    # Keep the files until the database writer confirms commit.
+                    remove_output_folder=False,
+                )
+            return sample_id, replicate_id, result_data, seed
 
-            # Write to database with retry logic
-            context.logger.info(f"Rank {rank} writing to database for Sample: {All_Samples[ind_sim]}, Replicate: {All_Replicates[ind_sim]}")
+        mpi_writer_error = None
+        if size == 1:
+            # With one rank there is no worker/writer split to coordinate.
+            indexes = np.arange(len(All_Samples))
+            context.logger.info(f"Rank 0 running {len(indexes)} simulations and writing their results")
+            for ind_sim in indexes:
+                if context.cancelled():
+                    context.logger.info("Rank 0: Simulation cancelled.")
+                    break
+                try:
+                    sample_id, replicate_id, result_data, seed = run_mpi_simulation(ind_sim)
+                except Exception as exc:
+                    context.logger.error(
+                        f"Rank 0: Error running simulation for Sample {All_Samples[ind_sim]}, "
+                        f"Replicate {All_Replicates[ind_sim]}: {exc}"
+                    )
+                    continue
+                insert_output(context.db_path, sample_id, replicate_id, result_data, seed=seed)
+                _cleanup_replicate_output(PhysiCellModel, sample_id, replicate_id, context.logger)
+        elif rank == 0:
+            # SQLite has one writer slot. Keep it on rank 0 and let simulation
+            # ranks send one compressed result at a time, with an acknowledgement
+            # only after the insert has committed.
+            context.logger.info(
+                f"Rank 0 is the SQLite writer; ranks 1-{size - 1} will run simulations"
+            )
+            finished_workers = 0
+            inserted_count = 0
+            while finished_workers < size - 1:
+                message = comm.recv(source=MPI.ANY_SOURCE, tag=_MPI_RESULT_TAG)
+                source_rank, message_type, *payload = message
+
+                if message_type == "done":
+                    finished_workers += 1
+                    context.logger.info(
+                        f"MPI worker {source_rank} finished ({finished_workers}/{size - 1})"
+                    )
+                    continue
+                if message_type == "error":
+                    mpi_writer_error = mpi_writer_error or payload[0]
+                    context.logger.error(payload[0])
+                    continue
+                if message_type != "result":
+                    mpi_writer_error = mpi_writer_error or (
+                        f"Received unknown MPI message type {message_type!r} from rank {source_rank}"
+                    )
+                    continue
+
+                sample_id, replicate_id, compressed_result, seed = payload
+                try:
+                    if mpi_writer_error is not None:
+                        raise RuntimeError(mpi_writer_error)
+                    insert_output(
+                        context.db_path,
+                        sample_id,
+                        replicate_id,
+                        compressed_result,
+                        compress=False,
+                        seed=seed,
+                    )
+                    inserted_count += 1
+                    if inserted_count == 1 or inserted_count % 50 == 0:
+                        context.logger.info(f"SQLite writer committed {inserted_count} results")
+                    ack_error = None
+                except Exception as exc:
+                    mpi_writer_error = mpi_writer_error or (
+                        f"SQLite writer failed for Sample {sample_id}, Replicate {replicate_id}: {exc}"
+                    )
+                    context.logger.error(mpi_writer_error)
+                    ack_error = mpi_writer_error
+
+                # Every worker waits on this acknowledgement before starting its
+                # next simulation. A failed write therefore cannot silently
+                # release a worker to continue with an uncommitted result.
+                comm.send(ack_error, dest=source_rank, tag=_MPI_ACK_TAG)
+
+        else:
+            worker_indexes = np.array_split(np.arange(len(All_Samples)), size - 1)[rank - 1]
+            context.logger.info(f"Rank {rank} assigned {len(worker_indexes)} simulations")
             try:
-                insert_output(context.db_path, All_Samples[ind_sim], All_Replicates[ind_sim], result_data, seed=seed)
-                context.logger.info(f"Rank {rank} successfully wrote results for Sample: {All_Samples[ind_sim]}, Replicate: {All_Replicates[ind_sim]}")
-            except Exception as e:
-                context.logger.error(f"Rank {rank} failed to write results for Sample: {All_Samples[ind_sim]}, Replicate: {All_Replicates[ind_sim]}: {e}")
-                raise
+                for ind_sim in worker_indexes:
+                    if context.cancelled():
+                        context.logger.info(f"Rank {rank}: Simulation cancelled.")
+                        break
+                    try:
+                        sample_id, replicate_id, result_data, seed = run_mpi_simulation(ind_sim)
+                    except Exception as exc:
+                        context.logger.error(
+                            f"Rank {rank}: Error running simulation for Sample {All_Samples[ind_sim]}, "
+                            f"Replicate {All_Replicates[ind_sim]}: {exc}"
+                        )
+                        continue
 
-        comm.Barrier()
-        MPI.Finalize()
+                    try:
+                        comm.send(
+                            (rank, "result", sample_id, replicate_id, compress_data(result_data), seed),
+                            dest=0,
+                            tag=_MPI_RESULT_TAG,
+                        )
+                        ack_error = comm.recv(source=0, tag=_MPI_ACK_TAG)
+                    except Exception as exc:
+                        worker_error = f"Rank {rank} could not hand off a simulation result to rank 0: {exc}"
+                        context.logger.error(worker_error)
+                        comm.send((rank, "error", worker_error), dest=0, tag=_MPI_RESULT_TAG)
+                        break
+
+                    if ack_error:
+                        context.logger.error(str(ack_error))
+                        break
+                    _cleanup_replicate_output(PhysiCellModel, sample_id, replicate_id, context.logger)
+            finally:
+                comm.send((rank, "done"), dest=0, tag=_MPI_RESULT_TAG)
+
+        if size > 1:
+            # Rank 0 drains every worker message, even after a permanent insert
+            # failure, so no rank is left blocked in a send or collective.
+            mpi_writer_error = comm.bcast(mpi_writer_error if rank == 0 else None, root=0)
+            if mpi_writer_error:
+                context.logger.error(f"MPI output writer stopped: {mpi_writer_error}")
 
     ###################################
     # Running sequentially
@@ -606,9 +747,18 @@ def run_simulations(context: ModelAnalysisContext):
                 raise
 
     if rank == 0:
-        print(f"Simulations completed and results stored in the database: {context.db_path}.")
-        # Disable WAL mode of the database to allow reading results without locks
-        _disable_wal_mode(context.db_path)
+        if not (use_mpi and mpi_writer_error):
+            print(f"Simulations completed and results stored in the database: {context.db_path}.")
+        # Disable WAL mode of the database to allow reading results without locks.
+        try:
+            _disable_wal_mode(context.db_path)
+        except Exception as exc:
+            if not (use_mpi and mpi_writer_error):
+                raise
+            context.logger.error(f"Could not finish SQLite WAL cleanup after writer failure: {exc}")
+
+    if use_mpi and mpi_writer_error:
+        raise RuntimeError(mpi_writer_error)
             
 if __name__ == "__main__":
     pass

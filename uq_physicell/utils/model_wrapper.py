@@ -9,7 +9,8 @@ from .sumstats import recreate_qoi_functions, summary_function
 def run_replicate(PhysiCellModel: PhysiCell_Model, sample_id: int, replicate_id: int,
                  ParametersXML: dict, ParametersRules: dict, qoi_functions:Union[dict, None]=None, qoi_def:dict={},
                  return_binary_output: bool = True, drop_columns: Union[list, None] = None, custom_summary_function:Union[callable, None]=None,
-                 return_seed: bool = False, random_seed: Union[int, None] = None) -> tuple:
+                 return_seed: bool = False, random_seed: Union[int, None] = None,
+                 remove_output_folder: bool = True) -> tuple:
     """Run a single replicate of the PhysiCell simulation.
     
     This function executes one simulation replicate with specified parameters and
@@ -38,6 +39,8 @@ def run_replicate(PhysiCellModel: PhysiCell_Model, sample_id: int, replicate_id:
             a 4th element of the returned tuple. Defaults to False.
         random_seed (int, optional): If given, forces this exact seed for the replicate
             (written to the XML). Defaults to None (reference-XML behaviour).
+        remove_output_folder (bool, optional): Whether the default summary callback
+            removes the replicate output directory after reading it. Defaults to True.
 
     Returns:
         tuple: A 3-tuple (sample_id, replicate_id, result_data), or a 4-tuple
@@ -63,7 +66,12 @@ def run_replicate(PhysiCellModel: PhysiCell_Model, sample_id: int, replicate_id:
         result_data = PhysiCellModel.RunModel(
             sample_id, replicate_id, ParametersXML,
             ParametersRules=ParametersRules,
-            SummaryFunction=lambda *args: summary_function(*args, qoi_functions=recreated_qoi_funcs, drop_columns=drop_columns, RemoveFolder=True),
+            SummaryFunction=lambda *args: summary_function(
+                *args,
+                qoi_functions=recreated_qoi_funcs,
+                drop_columns=drop_columns,
+                RemoveFolder=remove_output_folder,
+            ),
             random_seed=random_seed,
         )
     

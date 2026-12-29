@@ -40,6 +40,18 @@ class MockPhysiCellModel:
     def info(self):
         return "MockPhysiCellModel info"
 
+    def check_parameter_names(self, *args, **kwargs):
+        return None
+
+    def build_effective_config_fingerprint(self):
+        return {
+            "ini_file_hash": "ini",
+            "xml_file_hash": "xml",
+            "rules_file_hash": "rules",
+            "structure_config_hash": "structure",
+            "effective_run_hash": "run",
+        }
+
     def RunModel(self, *args, **kwargs):
         return {"out1": 1.0}
 
@@ -50,6 +62,7 @@ def mock_run_replicate(
     qoi_functions=None, qoi_def={},
     return_binary_output=True, drop_columns=None,
     custom_summary_function=None, return_seed=False, random_seed=None,
+    remove_output_folder=True,
 ):
     result = (sample_id, replicate_id, pickle.dumps({"out1": 1.0}))
     return result + (None,) if return_seed else result

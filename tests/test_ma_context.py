@@ -670,7 +670,7 @@ class TestRunSimulationsMPIMocked:
     no real MPI runtime required, unlike test_ma_mpi_run_simulations.py
     (which needs `mpiexec -n N` and is otherwise skipped)."""
 
-    def test_rank0_creates_db_and_runs_its_share(self, tmp_path):
+    def test_single_rank_mpi_runs_and_writes_locally(self, tmp_path):
         model = _make_mock_model(tmp_path, num_replicates=1)
         ctx = _make_context(tmp_path, "User-defined", {}, parallel_method="inter-node")
         ctx.set_samples({0: {"p1": 1.0}, 1: {"p1": 2.0}})
@@ -702,10 +702,10 @@ class TestRunSimulationsMPIMocked:
         mock_create.assert_called_once_with(ctx.db_path)
         assert mock_run_replicate.call_count == 2  # 2 samples x numReplicates=1, size=1
         assert mock_insert_output.call_count == 2
-        fake_comm.Barrier.assert_called_once()
-        fake_mpi.Finalize.assert_called_once()
+        fake_comm.recv.assert_not_called()
+        fake_comm.send.assert_not_called()
 
-    def test_nonzero_rank_uses_broadcasted_data_not_local_db_check(self, tmp_path):
+    def test_nonzero_rank_sends_results_to_writer_and_waits_for_ack(self, tmp_path):
         model = _make_mock_model(tmp_path, num_replicates=2)
         ctx = _make_context(tmp_path, "User-defined", {}, parallel_method="inter-node")
         ctx.set_samples({0: {"p1": 1.0}})  # 1 sample x numReplicates=2 -> All_Samples length 2
@@ -713,10 +713,12 @@ class TestRunSimulationsMPIMocked:
         fake_comm = MagicMock()
         fake_comm.Get_rank.return_value = 1
         fake_comm.Get_size.return_value = 2
-        # Broadcast call order: exist_db, All_Samples, All_Replicates, All_Parameters, All_Seeds
-        fake_comm.bcast.side_effect = [False, [], [], [], [111, 222]]
+        # Broadcast call order: startup status, exist_db, three arrays, seeds, final writer status.
+        fake_comm.bcast.side_effect = [None, False, [], [], [], [111, 222], None]
+        fake_comm.recv.side_effect = [None, None]
         fake_mpi = MagicMock()
         fake_mpi.COMM_WORLD = fake_comm
+        fake_mpi.ANY_SOURCE = -1
 
         with (
             patch("uq_physicell.model_analysis.ma_context.MPI", fake_mpi),
@@ -735,11 +737,97 @@ class TestRunSimulationsMPIMocked:
         mock_check.assert_not_called()
         mock_create.assert_not_called()
         mock_ins_meta.assert_not_called()
-        # np.array_split(arange(2), 2) -> rank 1 gets index [1] -> one simulation.
-        mock_run_replicate.assert_called_once()
+        # Rank 0 is reserved for SQLite, so the single worker gets both simulations.
+        assert mock_run_replicate.call_count == 2
+        assert mock_run_replicate.call_args.kwargs["remove_output_folder"] is False
+        mock_insert_output.assert_not_called()
+        assert fake_comm.send.call_count == 3  # two results and one done message
+        assert fake_comm.recv.call_count == 2  # an acknowledgement for each result
+
+    def test_rank0_serializes_all_worker_writes(self, tmp_path):
+        model = _make_mock_model(tmp_path, num_replicates=1)
+        ctx = _make_context(tmp_path, "User-defined", {}, parallel_method="inter-node")
+        ctx.set_samples({0: {"p1": 1.0}})
+
+        fake_comm = MagicMock()
+        fake_comm.Get_rank.return_value = 0
+        fake_comm.Get_size.return_value = 2
+        fake_comm.bcast.side_effect = lambda value, root=0: value
+        fake_comm.recv.side_effect = [
+            (1, "result", 0, 0, b"compressed-result", 7),
+            (1, "done"),
+        ]
+        fake_mpi = MagicMock()
+        fake_mpi.COMM_WORLD = fake_comm
+        fake_mpi.ANY_SOURCE = -1
+
+        with (
+            patch("uq_physicell.model_analysis.ma_context.MPI", fake_mpi),
+            patch("uq_physicell.model_analysis.ma_context.PhysiCell_Model", return_value=model),
+            patch("uq_physicell.model_analysis.ma_context.check_simulations_db",
+                  return_value=(False, [], [], [])),
+            patch("uq_physicell.model_analysis.ma_context.create_structure"),
+            patch("uq_physicell.model_analysis.ma_context.insert_metadata"),
+            patch("uq_physicell.model_analysis.ma_context.insert_param_space"),
+            patch("uq_physicell.model_analysis.ma_context.insert_qois"),
+            patch("uq_physicell.model_analysis.ma_context.insert_samples"),
+            patch("uq_physicell.model_analysis.ma_context.run_replicate") as mock_run_replicate,
+            patch("uq_physicell.model_analysis.ma_context.insert_output") as mock_insert_output,
+            patch("uq_physicell.model_analysis.ma_context._disable_wal_mode"),
+        ):
+            run_simulations(ctx)
+
+        mock_run_replicate.assert_not_called()
+        mock_insert_output.assert_called_once_with(
+            ctx.db_path,
+            0,
+            0,
+            b"compressed-result",
+            compress=False,
+            seed=7,
+        )
+        fake_comm.send.assert_called_once_with(None, dest=1, tag=4102)
+
+    def test_rank0_reports_writer_error_after_draining_workers(self, tmp_path):
+        model = _make_mock_model(tmp_path, num_replicates=1)
+        ctx = _make_context(tmp_path, "User-defined", {}, parallel_method="inter-node")
+        ctx.set_samples({0: {"p1": 1.0}})
+
+        fake_comm = MagicMock()
+        fake_comm.Get_rank.return_value = 0
+        fake_comm.Get_size.return_value = 3
+        fake_comm.bcast.side_effect = lambda value, root=0: value
+        fake_comm.recv.side_effect = [
+            (1, "result", 0, 0, b"first-result", 7),
+            (2, "result", 0, 1, b"second-result", 8),
+            (1, "done"),
+            (2, "done"),
+        ]
+        fake_mpi = MagicMock()
+        fake_mpi.COMM_WORLD = fake_comm
+        fake_mpi.ANY_SOURCE = -1
+
+        with (
+            patch("uq_physicell.model_analysis.ma_context.MPI", fake_mpi),
+            patch("uq_physicell.model_analysis.ma_context.PhysiCell_Model", return_value=model),
+            patch("uq_physicell.model_analysis.ma_context.check_simulations_db",
+                  return_value=(False, [], [], [])),
+            patch("uq_physicell.model_analysis.ma_context.create_structure"),
+            patch("uq_physicell.model_analysis.ma_context.insert_metadata"),
+            patch("uq_physicell.model_analysis.ma_context.insert_param_space"),
+            patch("uq_physicell.model_analysis.ma_context.insert_qois"),
+            patch("uq_physicell.model_analysis.ma_context.insert_samples"),
+            patch("uq_physicell.model_analysis.ma_context.insert_output",
+                  side_effect=RuntimeError("write failed")) as mock_insert_output,
+            patch("uq_physicell.model_analysis.ma_context._disable_wal_mode"),
+        ):
+            with pytest.raises(RuntimeError, match="SQLite writer failed.*write failed"):
+                run_simulations(ctx)
+
         mock_insert_output.assert_called_once()
-        fake_comm.Barrier.assert_called_once()
-        fake_mpi.Finalize.assert_called_once()
+        assert fake_comm.recv.call_count == 4
+        assert fake_comm.send.call_count == 2
+        assert all(call.args[0] for call in fake_comm.send.call_args_list)
 
     def _rank0_fake_mpi(self):
         fake_comm = MagicMock()

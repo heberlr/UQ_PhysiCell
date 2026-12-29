@@ -4,6 +4,8 @@
 import os
 import tempfile
 import pickle
+import sqlite3
+import threading
 import pytest
 import pandas as pd
 import numpy as np
@@ -23,7 +25,9 @@ from uq_physicell.database.ma_db import (
     load_data_unserialized,
     load_structure,
     get_storage_mode,
+    _enable_wal_mode,
 )
+from uq_physicell.database import ma_db
 
 
 @pytest.fixture
@@ -162,7 +166,7 @@ class TestModularLoadFunctions:
         assert 'total_cells_2' in df_unserialized.columns
         assert 'time_0' in df_unserialized.columns
         assert 'max_radius_0' in df_unserialized.columns
-    
+
     def test_load_data_unserialized_filtered(self, sample_database):
         """Test load_data_unserialized with sample filter."""
         df_unserialized = load_data_unserialized(sample_database, sample_ids=[0])
@@ -203,6 +207,70 @@ class TestModularLoadFunctions:
         assert 'SampleID' in ids.columns
         assert 'ReplicateID' in ids.columns
         assert 'Data' not in ids.columns
+
+
+def test_insert_output_waits_for_transient_write_lock(tmp_path, monkeypatch):
+    """A writer blocked by another connection retries and inserts after release."""
+    db_file = str(tmp_path / "locked_output.db")
+    create_structure(db_file)
+    _enable_wal_mode(db_file)
+
+    # Keep the SQLite busy timeout short so the test exercises our retry loop.
+    monkeypatch.setattr(ma_db, "_SQLITE_BUSY_TIMEOUT_SECONDS", 0.02)
+
+    blocker = sqlite3.connect(db_file)
+    blocker.execute("BEGIN IMMEDIATE")
+    started = threading.Event()
+    finished = threading.Event()
+    retry_observed = threading.Event()
+    failures = []
+    original_lock_check = ma_db._is_sqlite_lock_error
+
+    def observe_lock_error(error):
+        is_lock_error = original_lock_check(error)
+        if is_lock_error:
+            retry_observed.set()
+        return is_lock_error
+
+    monkeypatch.setattr(ma_db, "_is_sqlite_lock_error", observe_lock_error)
+
+    def write_output():
+        started.set()
+        try:
+            insert_output(db_file, 17, 3, b"test result", compress=False)
+        except Exception as error:  # captured for assertion in the test thread
+            failures.append(error)
+        finally:
+            finished.set()
+
+    writer = threading.Thread(target=write_output)
+    writer.start()
+    try:
+        assert started.wait(timeout=1)
+        assert retry_observed.wait(timeout=1), "writer should encounter the held lock"
+        assert not finished.is_set(), "writer should still be waiting while the lock is held"
+    finally:
+        blocker.commit()
+        blocker.close()
+        writer.join(timeout=3)
+
+    assert not writer.is_alive()
+    assert failures == []
+    with sqlite3.connect(db_file) as connection:
+        rows = connection.execute(
+            "SELECT SampleID, ReplicateID, Data FROM Output"
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][:2] == (17, 3)
+    assert bytes(rows[0][2]) == b"test result"
+
+
+def test_insert_output_does_not_retry_non_lock_errors(tmp_path):
+    db_file = str(tmp_path / "missing_output_table.db")
+    sqlite3.connect(db_file).close()
+
+    with pytest.raises(RuntimeError, match="no such table: Output"):
+        insert_output(db_file, 1, 1, b"test result", compress=False)
 
 
 class _FakeTimeStep:
@@ -365,6 +433,65 @@ class TestDatabaseCreation:
         finally:
             if os.path.exists(db_file):
                 os.remove(db_file)
+
+
+def test_empty_sample_round_trip_and_qoi_discovery(tmp_path, monkeypatch):
+    from uq_physicell.model_analysis import utils
+    from uq_physicell.model_analysis.samplers import run_local_sampler
+
+    db = str(tmp_path / 'study.db')
+    create_structure(db)
+    samples = run_local_sampler({}, 'OAT')
+    assert samples == {0: {}}
+    insert_samples(db, samples)
+    insert_output(db, 0, 0, pickle.dumps([]))
+    assert load_samples(db) == samples
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT * FROM Samples').fetchall() == [(0, None, None)]
+    monkeypatch.setattr(utils, '_qoi_process_run', lambda key: [
+        {'SampleID': key[0], 'ReplicateID': key[1], 'time': 0, 'q': 42}
+    ])
+    result = utils.calculate_qoi_from_db_file(db, {'q': lambda mcds: 42}, mode='long')
+    assert result[['SampleID', 'ReplicateID', 'q']].values.tolist() == [[0, 0, 42]]
+
+
+@pytest.mark.parametrize('legacy', ['missing', 'current'])
+def test_empty_sample_resume_with_more_replicates(tmp_path, monkeypatch, legacy):
+    from uq_physicell import PhysiCell_Model
+    from uq_physicell.database.ma_db import check_simulations_db
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'project').write_text('')
+    (tmp_path / 'settings.xml').write_text(
+        '<PhysiCell_settings><parallel><omp_num_threads>1</omp_num_threads></parallel>'
+        '<cell_rules><rulesets><ruleset format="csv" enabled="false">'
+        '<folder>.</folder><filename>rules.csv</filename></ruleset></rulesets></cell_rules>'
+        '</PhysiCell_settings>'
+    )
+    ini = tmp_path / 'study.ini'
+    def write_ini(count, extra=''):
+        ini.write_text(f'[M]\nexecutable = ./project\nconfigfile_ref = settings.xml\nnumreplicates = {count}\n{extra}')
+    write_ini(3)
+    model = PhysiCell_Model(str(ini), 'M')
+    db = str(tmp_path / 'study.db')
+    create_structure(db)
+    insert_metadata(db, 'OAT', str(ini), 'M', effective_run_hash=model.build_effective_config_fingerprint()['effective_run_hash'])
+    if legacy == 'current':
+        insert_samples(db, {0: {}})
+    for replicate in range(3):
+        insert_output(db, 0, replicate, pickle.dumps([]))
+    write_ini(5)
+    model = PhysiCell_Model(str(ini), 'M')
+    exists, parameters, samples, replicates = check_simulations_db(model, 'OAT', {}, {0: {}}, {}, db)
+    assert exists and parameters == [{}, {}] and samples == [0, 0]
+    assert set(replicates) == {3, 4}
+    assert load_samples(db) == {0: {}}
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT * FROM Samples').fetchall() == [(0, None, None)]
+    write_ini(5, "parameters = {'.//parallel/omp_num_threads': '2'}\n")
+    changed_model = PhysiCell_Model(str(ini), 'M')
+    with pytest.raises(ValueError, match='configuration hash mismatch'):
+        check_simulations_db(changed_model, 'OAT', {}, {0: {}}, {}, db)
 
 
 class TestOutputSeedMigration:
