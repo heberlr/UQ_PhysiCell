@@ -237,7 +237,7 @@
         <rulesets>
             <ruleset protocol="CBHG" version="3.0" format="csv" enabled="true">
                 <folder>./config</folder>
-                <filename>cell_rules_pressure.csv</filename>
+                <filename>cell_rules_both.csv</filename>
             </ruleset>
         </rulesets>
         <settings />
