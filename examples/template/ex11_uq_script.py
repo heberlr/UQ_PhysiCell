@@ -82,7 +82,7 @@ model_config_B = {"ini_path": "uq_config.ini", "struc_name": "ModelB"}
 model_config_C = {"ini_path": "uq_config.ini", "struc_name": "ModelC"}
 
 prior_A = Distribution(
-    cell_cycle_entry=RV("uniform", 1111, 555),          # uniform on [1111, 1666] min
+    cell_cycle_entry=RV("uniform", 1111, 555),          # uniform on [1111, 1666] min (duration of cell cycle entry)
     apoptosis_rate=RV("uniform", 4.25e-5, 2.13e-5),     # uniform on [4.25e-5, 6.38e-5] 1/min
 )
 prior_B = Distribution(
