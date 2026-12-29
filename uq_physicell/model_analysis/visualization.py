@@ -84,8 +84,7 @@ def plot_qoi_over_time(df_plot, selected_qoi, ax, plot_mcse_range=False, show_le
     """
     # Prepare the data for seaborn
     if 'time' in df_plot.index.names:
-        df_plot = df_plot.reset_index()
-        df_plot.rename(columns={'time': 'Time'}, inplace=True)
+        df_plot = df_plot.reset_index().rename(columns={'time': 'Time'})
         plot_data = df_plot[['Time', selected_qoi, 'SampleID']].dropna()
     else:
         plot_data = convert_df_to_df_over_time(df_plot, selected_qoi)

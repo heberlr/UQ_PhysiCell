@@ -628,7 +628,7 @@ def define_qois(main_window):
     def remove_qoi():
         qoi_name = qoi_combo.currentText()
         # Remove
-        main_window.df_qois.drop(main_window.df_qois[main_window.df_qois['QoI_Name'] == qoi_name].index, inplace=True)
+        main_window.df_qois = main_window.df_qois.drop(main_window.df_qois[main_window.df_qois['QoI_Name'] == qoi_name].index)
 
         # Update the table display
         update_qoi_table()

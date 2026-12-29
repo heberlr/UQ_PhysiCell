@@ -727,7 +727,7 @@ def load_data_unserialized(db_file: str, sample_ids: list = None,
     
     # If QoIs are defined, expand them into columns
     if df_qois['QOI_Name'].values[0] is not None:
-        df_data_unserialized.drop(columns=['Data'], inplace=True)
+        df_data_unserialized = df_data_unserialized.drop(columns=['Data'])
         
         for qoi in df_qois['QOI_Name']:
             for i in range(df_output.shape[0]):
