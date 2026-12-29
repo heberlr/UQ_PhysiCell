@@ -1199,6 +1199,9 @@ def test_run_abc_calibration_final_persist_failure_logs_warning(tmp_path, caplog
     assert any("Could not persist calibration metadata" in r.message for r in caplog.records)
 
 
+# The test divides by zero on purpose, so numpy's warnings about it are expected here.
+@pytest.mark.filterwarnings("ignore:invalid value encountered:RuntimeWarning")
+@pytest.mark.filterwarnings("ignore:divide by zero encountered:RuntimeWarning")
 def test_patch_pyabc_nan_particle_weight_guards_degenerate_weight():
     """A proposed parameter landing far enough into a transition kernel's tail
     can make both prior and transition density underflow to exactly 0.0,

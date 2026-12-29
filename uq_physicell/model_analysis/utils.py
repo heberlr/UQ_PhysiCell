@@ -54,7 +54,7 @@ def _reshape_sa_expanded_data(expanded_data: pd.DataFrame, qoi_columns: list) ->
             f"{col[0]}_{int(col[1])}" if col[0] != 'time' else f"time_{int(col[1])}"
             for col in reshaped_data.columns
         ]
-        reshaped_data.reset_index(inplace=True)
+        reshaped_data = reshaped_data.reset_index()
 
         return reshaped_data
     except Exception as e:
@@ -690,9 +690,9 @@ def get_mean_std_qois(df_qois: pd.DataFrame, filter_columns: list = []) -> pd.Da
     """
     df_grouped = df_qois.groupby(['SampleID']+filter_columns)
     df_mean = df_grouped.mean(numeric_only=True) # ignores NaN values
-    df_mean.drop(columns=['ReplicateID'], inplace=True)
+    df_mean = df_mean.drop(columns=['ReplicateID'])
     df_std = df_grouped.std(numeric_only=True) # ignores NaN values
-    df_std.drop(columns=['ReplicateID'], inplace=True)
+    df_std = df_std.drop(columns=['ReplicateID'])
     return df_mean, df_std
 
 def get_relative_mcse_qois(df_mean: pd.DataFrame, df_std: pd.DataFrame, num_replicates: int, time_columns: list) -> pd.DataFrame:

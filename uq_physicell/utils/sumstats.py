@@ -443,7 +443,7 @@ def summary_function(outputPath:str, summaryFile:Union[str, None], dic_params:di
                 df_list = []
                 for mcds in list_mcds:
                     df_cell = mcds.get_cell_df()
-                    df_cell.drop(columns=drop_columns, inplace=True, errors='ignore')
+                    df_cell = df_cell.drop(columns=drop_columns, errors='ignore')
                     df_list.append(df_cell)
                 return df_list
         else:

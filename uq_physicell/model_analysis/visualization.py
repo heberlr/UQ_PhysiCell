@@ -53,7 +53,7 @@ def get_mcse_legend_handles() -> list[Patch]:
         its color and label.
     """
     return [
-        Patch(facecolor='green', alpha=0.3, label='Excelent (<1%)'),
+        Patch(facecolor='green', alpha=0.3, label='Excellent (<1%)'),
         Patch(facecolor='blue', alpha=0.3, label='Acceptable ([1%,5%])'),
         Patch(facecolor='yellow', alpha=0.3, label='Cautionary ([5%,10%])'),
         Patch(facecolor='red', alpha=0.3, label='Unreliable (>10%)')
@@ -84,8 +84,7 @@ def plot_qoi_over_time(df_plot, selected_qoi, ax, plot_mcse_range=False, show_le
     """
     # Prepare the data for seaborn
     if 'time' in df_plot.index.names:
-        df_plot = df_plot.reset_index()
-        df_plot.rename(columns={'time': 'Time'}, inplace=True)
+        df_plot = df_plot.reset_index().rename(columns={'time': 'Time'})
         plot_data = df_plot[['Time', selected_qoi, 'SampleID']].dropna()
     else:
         plot_data = convert_df_to_df_over_time(df_plot, selected_qoi)
