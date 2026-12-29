@@ -736,8 +736,8 @@ def load_data_unserialized(db_file: str, sample_ids: list = None,
                 
                 # Save time series data as separate columns
                 for idx in range(len(qoi_values)):
-                    df_data_unserialized.at[i, f"{qoi}_{idx}"] = qoi_values[idx]
-                    df_data_unserialized.at[i, f"time_{idx}"] = time_values[idx]
+                    df_data_unserialized.loc[i, f"{qoi}_{idx}"] = qoi_values[idx]
+                    df_data_unserialized.loc[i, f"time_{idx}"] = time_values[idx]
     
     return df_data_unserialized
     
