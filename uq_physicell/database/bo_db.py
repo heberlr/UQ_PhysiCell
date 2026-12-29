@@ -342,7 +342,7 @@ def insert_gp_models(db_path:str, iteration_id:int, gp_model:ModelListGP, score:
             raise RuntimeError("PyTorch is not available. Cannot serialize GP models.")
         # Serialize the GP model into a binary object
         buffer = io.BytesIO()
-        torch.save(gp_model.state_dict(), buffer, _use_new_zipfile_serialization=False)
+        torch.save(gp_model.state_dict(), buffer)
         gp_model_binary = buffer.getvalue()
         # Connect to the database and insert the GP model with timeout
         conn = sqlite3.connect(db_path, timeout=30.0)
@@ -503,6 +503,17 @@ def load_qois(db_file: str) -> pd.DataFrame:
     finally:
         conn.close()
 
+def _deserialize_gp_state(blob: bytes) -> dict:
+    """
+    Deserialize a GP state dict stored in GP_Models.GP_Model.
+
+    Databases written by earlier versions hold blobs in torch's legacy (non-zipfile) format, which
+    recent PyTorch versions refuse to read with ``weights_only=True``. Only those blobs are loaded
+    with full unpickling, which can execute code: open databases from trusted sources only.
+    """
+    is_zipfile = blob[:4] == b'PK\x03\x04'
+    return torch.load(io.BytesIO(blob), map_location=torch.device('cpu'), weights_only=is_zipfile)
+
 def load_gp_models(db_file: str) -> pd.DataFrame:
     """Load Gaussian Process models from the BO database.
     
@@ -534,7 +545,7 @@ def load_gp_models(db_file: str) -> pd.DataFrame:
         df_gp_models = pd.DataFrame(gp_models, columns=columns)
         # Deserialize the GP_Model column
         df_gp_models['GP_Model'] = df_gp_models['GP_Model'].apply(
-            lambda x: torch.load(io.BytesIO(x), map_location=torch.device('cpu')) if x is not None else None
+            lambda x: _deserialize_gp_state(x) if x is not None else None
         )
         if 'ConvergenceStatus' in df_gp_models.columns:
             df_gp_models['ConvergenceStatus'] = df_gp_models['ConvergenceStatus'].apply(

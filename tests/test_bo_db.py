@@ -317,6 +317,20 @@ class TestInsertAndLoad:
         row0 = df[df['IterationID'] == 0].iloc[0]
         assert row0['Score'] == 0.99
 
+    def test_load_gp_models_legacy_format(self, sample_database):
+        """Databases from earlier versions store GP blobs in torch's non-zipfile format."""
+        state = make_gp_model().state_dict()
+        buffer = io.BytesIO()
+        torch.save(state, buffer, _use_new_zipfile_serialization=False)
+        conn = sqlite3.connect(sample_database)
+        conn.execute("UPDATE GP_Models SET GP_Model = ? WHERE IterationID = 0", (buffer.getvalue(),))
+        conn.commit()
+        conn.close()
+        df = load_gp_models(sample_database)
+        loaded = df[df['IterationID'] == 0].iloc[0]['GP_Model']
+        assert loaded.keys() == state.keys()
+        assert all(torch.equal(loaded[k], state[k]) for k in state)
+
     def test_load_samples_all(self, sample_database):
         df = load_samples(sample_database)
         assert df.shape[0] == 4  # 2 samples * 2 params
